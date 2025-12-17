@@ -1,0 +1,453 @@
+{
+	"info": {
+		"_postman_id": "qdrant-rag-chat-api",
+		"name": "QdrantRAG Chat API",
+		"description": "Collection for testing QdrantRAG Chat API with Hybrid Search and Session Management.\n\n## Features\n- Chat with RAG (Hybrid Search + ColBERT reranking)\n- Session management (MongoDB)\n- Turn memory and reference resolution (Redis)\n\n## Setup\n1. Start services: `docker-compose up -d`\n2. Start API: `python -m api.main`\n3. Import this collection into Postman",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"variable": [
+		{
+			"key": "base_url",
+			"value": "http://localhost:8000",
+			"type": "string"
+		},
+		{
+			"key": "session_id",
+			"value": "",
+			"type": "string"
+		}
+	],
+	"item": [
+		{
+			"name": "Health & Info",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/health",
+							"host": ["{{base_url}}"],
+							"path": ["health"]
+						},
+						"description": "Check health status of all services (Qdrant, Redis, MongoDB, Ollama)"
+					},
+					"response": []
+				},
+				{
+					"name": "Get API Info",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/info",
+							"host": ["{{base_url}}"],
+							"path": ["info"]
+						},
+						"description": "Get API version and model information"
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Chat",
+			"item": [
+				{
+					"name": "1. Start New Chat",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var jsonData = pm.response.json();",
+									"pm.collectionVariables.set('session_id', jsonData.session_id);",
+									"console.log('Session ID saved:', jsonData.session_id);"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"message\": \"Harry Potter là ai?\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/chat",
+							"host": ["{{base_url}}"],
+							"path": ["chat"]
+						},
+						"description": "Start a new chat session. Session ID will be automatically saved for subsequent requests."
+					},
+					"response": []
+				},
+				{
+					"name": "2. Continue Chat (Same Session)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"message\": \"Anh ấy học ở trường nào?\",\n    \"session_id\": \"{{session_id}}\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/chat",
+							"host": ["{{base_url}}"],
+							"path": ["chat"]
+						},
+						"description": "Continue the conversation. Notice 'Anh ấy' will be resolved to 'Harry Potter' from context."
+					},
+					"response": []
+				},
+				{
+					"name": "3. Reference Resolution Test",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"message\": \"Kể thêm về cái đó\",\n    \"session_id\": \"{{session_id}}\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/chat",
+							"host": ["{{base_url}}"],
+							"path": ["chat"]
+						},
+						"description": "Test reference resolution. 'cái đó' should be resolved to the last topic."
+					},
+					"response": []
+				},
+				{
+					"name": "4. English Query Test",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"message\": \"What is hybrid search and how does it work?\",\n    \"session_id\": \"{{session_id}}\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/chat",
+							"host": ["{{base_url}}"],
+							"path": ["chat"]
+						},
+						"description": "Test with English query"
+					},
+					"response": []
+				},
+				{
+					"name": "5. Follow-up Question",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"message\": \"Tell me more\",\n    \"session_id\": \"{{session_id}}\"\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/chat",
+							"host": ["{{base_url}}"],
+							"path": ["chat"]
+						},
+						"description": "Test 'tell me more' follow-up - should use context from previous query"
+					},
+					"response": []
+				},
+				{
+					"name": "Chat with Custom Settings",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"message\": \"Explain RAG architecture in detail\",\n    \"session_id\": \"{{session_id}}\",\n    \"max_sources\": 8,\n    \"temperature\": 0.3\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/chat",
+							"host": ["{{base_url}}"],
+							"path": ["chat"]
+						},
+						"description": "Chat with custom max_sources and temperature"
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Sessions",
+			"item": [
+				{
+					"name": "List All Sessions",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/sessions?page=1&page_size=20",
+							"host": ["{{base_url}}"],
+							"path": ["sessions"],
+							"query": [
+								{
+									"key": "page",
+									"value": "1"
+								},
+								{
+									"key": "page_size",
+									"value": "20"
+								}
+							]
+						},
+						"description": "List all chat sessions with pagination"
+					},
+					"response": []
+				},
+				{
+					"name": "Get Session Details",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/sessions/{{session_id}}",
+							"host": ["{{base_url}}"],
+							"path": ["sessions", "{{session_id}}"]
+						},
+						"description": "Get full session details including all messages and current state"
+					},
+					"response": []
+				},
+				{
+					"name": "Clear Session State",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/sessions/{{session_id}}/clear-state",
+							"host": ["{{base_url}}"],
+							"path": ["sessions", "{{session_id}}", "clear-state"]
+						},
+						"description": "Clear conversation state (Redis) while keeping history (MongoDB). Useful to reset context."
+					},
+					"response": []
+				},
+				{
+					"name": "Delete Session",
+					"request": {
+						"method": "DELETE",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/sessions/{{session_id}}",
+							"host": ["{{base_url}}"],
+							"path": ["sessions", "{{session_id}}"]
+						},
+						"description": "Delete a session completely (both MongoDB history and Redis state)"
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Demo Flows",
+			"item": [
+				{
+					"name": "Flow 1: Harry Potter Q&A",
+					"item": [
+						{
+							"name": "1.1 Ask about Harry",
+							"event": [
+								{
+									"listen": "test",
+									"script": {
+										"exec": [
+											"var jsonData = pm.response.json();",
+											"pm.collectionVariables.set('session_id', jsonData.session_id);"
+										],
+										"type": "text/javascript"
+									}
+								}
+							],
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "Content-Type",
+										"value": "application/json"
+									}
+								],
+								"body": {
+									"mode": "raw",
+									"raw": "{\n    \"message\": \"Tell me about Harry Potter\"\n}"
+								},
+								"url": {
+									"raw": "{{base_url}}/chat",
+									"host": ["{{base_url}}"],
+									"path": ["chat"]
+								}
+							},
+							"response": []
+						},
+						{
+							"name": "1.2 Ask about his school",
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "Content-Type",
+										"value": "application/json"
+									}
+								],
+								"body": {
+									"mode": "raw",
+									"raw": "{\n    \"message\": \"What school does he attend?\",\n    \"session_id\": \"{{session_id}}\"\n}"
+								},
+								"url": {
+									"raw": "{{base_url}}/chat",
+									"host": ["{{base_url}}"],
+									"path": ["chat"]
+								}
+							},
+							"response": []
+						},
+						{
+							"name": "1.3 Ask for more details",
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "Content-Type",
+										"value": "application/json"
+									}
+								],
+								"body": {
+									"mode": "raw",
+									"raw": "{\n    \"message\": \"Tell me more about that\",\n    \"session_id\": \"{{session_id}}\"\n}"
+								},
+								"url": {
+									"raw": "{{base_url}}/chat",
+									"host": ["{{base_url}}"],
+									"path": ["chat"]
+								}
+							},
+							"response": []
+						}
+					]
+				},
+				{
+					"name": "Flow 2: Technical Q&A",
+					"item": [
+						{
+							"name": "2.1 Ask about Qdrant",
+							"event": [
+								{
+									"listen": "test",
+									"script": {
+										"exec": [
+											"var jsonData = pm.response.json();",
+											"pm.collectionVariables.set('session_id', jsonData.session_id);"
+										],
+										"type": "text/javascript"
+									}
+								}
+							],
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "Content-Type",
+										"value": "application/json"
+									}
+								],
+								"body": {
+									"mode": "raw",
+									"raw": "{\n    \"message\": \"What is Qdrant vector database?\"\n}"
+								},
+								"url": {
+									"raw": "{{base_url}}/chat",
+									"host": ["{{base_url}}"],
+									"path": ["chat"]
+								}
+							},
+							"response": []
+						},
+						{
+							"name": "2.2 Ask about hybrid search",
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "Content-Type",
+										"value": "application/json"
+									}
+								],
+								"body": {
+									"mode": "raw",
+									"raw": "{\n    \"message\": \"How does hybrid search work with it?\",\n    \"session_id\": \"{{session_id}}\"\n}"
+								},
+								"url": {
+									"raw": "{{base_url}}/chat",
+									"host": ["{{base_url}}"],
+									"path": ["chat"]
+								}
+							},
+							"response": []
+						},
+						{
+							"name": "2.3 Ask about ColBERT",
+							"request": {
+								"method": "POST",
+								"header": [
+									{
+										"key": "Content-Type",
+										"value": "application/json"
+									}
+								],
+								"body": {
+									"mode": "raw",
+									"raw": "{\n    \"message\": \"What about ColBERT reranking?\",\n    \"session_id\": \"{{session_id}}\"\n}"
+								},
+								"url": {
+									"raw": "{{base_url}}/chat",
+									"host": ["{{base_url}}"],
+									"path": ["chat"]
+								}
+							},
+							"response": []
+						}
+					]
+				}
+			]
+		}
+	]
+}
