@@ -9,9 +9,9 @@ from typing import List, Dict, Any, Optional
 import ollama
 import logging
 import time
-import json
+# import json
 import re
-from datetime import datetime
+# from datetime import datetime
 
 from ..models.search_result import SearchResult, ResponseAnalysis
 from ..config.settings import Settings
@@ -45,7 +45,9 @@ class ResponseGenerator:
         search_results: List[SearchResult],
         max_sources: Optional[int] = None,
         temperature: Optional[float] = None,
-        custom_instructions: Optional[str] = None
+        custom_instructions: Optional[str] = None,
+        original_query: Optional[str] = None,
+        original_language: Optional[str] = None
     ) -> ResponseAnalysis:
         """Generate intelligent response with quality analysis using Ollama."""
         start_time = time.time()
@@ -65,10 +67,10 @@ class ResponseGenerator:
         context = self._build_context(top_sources)
         
         # Create system prompt with response guidelines
-        system_prompt = self._create_system_prompt(custom_instructions)
+        system_prompt = self._create_system_prompt(custom_instructions, original_language)
         
-        # Create user prompt
-        user_prompt = self._create_user_prompt(query, context)
+        # Create user prompt (include original query for terminology)
+        user_prompt = self._create_user_prompt(query, context, original_query)
         
         try:
             # Generate response using Ollama
@@ -190,18 +192,25 @@ class ResponseGenerator:
         
         return "\n".join(context_parts)
     
-    def _create_system_prompt(self, custom_instructions: Optional[str] = None) -> str:
+    def _create_system_prompt(self, custom_instructions: Optional[str] = None, original_language: Optional[str] = None) -> str:
         """Create comprehensive system prompt for response generation."""
-        base_prompt = """You are a helpful AI assistant. Your task is to answer the user's question using ONLY the provided context.
+        # Determine response language
+        if original_language == "vietnamese":
+            language_instruction = "\n7. IMPORTANT: You MUST respond in Vietnamese (Tiếng Việt) because the user asked in Vietnamese."
+        else:
+            language_instruction = ""
+        
+        base_prompt = f"""You are a helpful AI assistant. Your task is to answer the user's question using ONLY the provided context.
 
     STRICT RULES:
     1. Use ONLY information that is explicitly present in the provided context.
     2. If the context does NOT contain relevant information to answer the question, respond EXACTLY with this phrase and nothing else:
-    "I don't have information about that in my knowledge base."
+    "Tôi không có thông tin về điều đó trong cơ sở dữ liệu." (if responding in Vietnamese)
+    OR "I don't have information about that in my knowledge base." (if responding in English)
     3. NEVER add extra explanations, repeat the question, or describe what the context does or does not contain.
     4. NEVER make up information or use external/general knowledge.
     5. When answering, be concise and natural — 2–4 sentences is usually sufficient.
-    6. NEVER mention sources, document IDs, scores, titles, or refer to the context itself.
+    6. NEVER mention sources, document IDs, scores, titles, or refer to the context itself.{language_instruction}
 
     Answer directly and naturally based solely on the context."""
         
@@ -210,9 +219,20 @@ class ResponseGenerator:
         
         return base_prompt
     
-    def _create_user_prompt(self, query: str, context: str) -> str:
+    def _create_user_prompt(self, query: str, context: str, original_query: Optional[str] = None) -> str:
         """Create structured user prompt with query and context."""
-        return f"""Context:
+        # If there's an original query (e.g., Vietnamese), include it so LLM uses correct terminology
+        if original_query and original_query != query:
+            return f"""Context:
+{context}
+
+Question (translated for search): {query}
+Original question from user: {original_query}
+
+Answer the question briefly and directly based on the context above.
+IMPORTANT: Use the exact terminology from the user's original question. For example, if the user asked about "chim cú" (owl), respond using "chim cú", not "chim ưng" (hawk)."""
+        else:
+            return f"""Context:
 {context}
 
 Question: {query}

@@ -58,6 +58,18 @@ class Settings(BaseSettings):
     # Conversation Configuration
     max_turn_memory: int = Field(5, env="MAX_TURN_MEMORY")
     
+    # OpenRouter Configuration (Cloud LLM)
+    openrouter_api_key: Optional[str] = Field(None, env="OPENROUTER_API_KEY")
+    openrouter_model: str = Field("z-ai/glm-4.5-air:free", env="OPENROUTER_MODEL")
+    openrouter_base_url: str = Field("https://openrouter.ai/api/v1", env="OPENROUTER_BASE_URL")
+    
+    # Groq Configuration (Cloud LLM - Fast inference)
+    groq_api_key: Optional[str] = Field(None, env="GROQ_API_KEY")
+    groq_model: str = Field("llama-3.1-8b-instant", env="GROQ_MODEL")
+    
+    # LLM Provider Selection: "ollama", "openrouter", or "groq"
+    llm_provider: str = Field("groq", env="LLM_PROVIDER")
+    
     # Development Settings
     debug: bool = Field(False, env="DEBUG")
     environment: str = Field("development", env="ENVIRONMENT")

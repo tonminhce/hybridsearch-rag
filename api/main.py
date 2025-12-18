@@ -50,6 +50,9 @@ from core.services.conversation_service import ConversationService
 from core.services.embedding_service import EmbeddingService
 from core.services.search_engine import HybridSearchEngine
 from core.services.response_generator import ResponseGenerator
+from core.services.openrouter_generator import OpenRouterGenerator
+from core.services.groq_generator import GroqGenerator
+from core.services.query_translator import QueryTranslator
 from core.database.qdrant_client import QdrantManager
 from core.database.document_store import DocumentStore
 
@@ -67,7 +70,8 @@ settings: Settings = None
 conversation_service: ConversationService = None
 embedding_service: EmbeddingService = None
 search_engine: HybridSearchEngine = None
-response_generator: ResponseGenerator = None
+response_generator = None  # Can be ResponseGenerator (Ollama), OpenRouterGenerator, or GroqGenerator
+query_translator: QueryTranslator = None  # For Vietnamese → English translation
 qdrant_manager: QdrantManager = None
 
 
@@ -75,7 +79,7 @@ qdrant_manager: QdrantManager = None
 async def lifespan(app: FastAPI):
     """Application lifespan - startup and shutdown."""
     global settings, conversation_service, embedding_service
-    global search_engine, response_generator, qdrant_manager
+    global search_engine, response_generator, query_translator, qdrant_manager
     
     logger.info("🚀 Starting QdrantRAG Chat API...")
     
@@ -95,8 +99,20 @@ async def lifespan(app: FastAPI):
     # Search engine
     search_engine = HybridSearchEngine(qdrant_manager, embedding_service, settings)
     
-    # Response generator
-    response_generator = ResponseGenerator(settings)
+    # Query translator (Vietnamese → English for vector search)
+    query_translator = QueryTranslator(settings)
+    logger.info("Query Translator initialized for Vietnamese → English translation")
+    
+    # Response generator - choose based on LLM_PROVIDER setting
+    if settings.llm_provider == "groq":
+        logger.info(f"Using Groq with model: {settings.groq_model}")
+        response_generator = GroqGenerator(settings)
+    elif settings.llm_provider == "openrouter":
+        logger.info(f"Using OpenRouter with model: {settings.openrouter_model}")
+        response_generator = OpenRouterGenerator(settings)
+    else:
+        logger.info(f"Using Ollama with model: {settings.ollama_model}")
+        response_generator = ResponseGenerator(settings)
     
     # Conversation service
     conversation_service = ConversationService(settings)
@@ -108,6 +124,9 @@ async def lifespan(app: FastAPI):
     
     # Shutdown
     logger.info("Shutting down...")
+    if settings.llm_provider in ["openrouter", "groq"] and hasattr(response_generator, 'close'):
+        if settings.llm_provider == "openrouter":
+            await response_generator.close()
     await conversation_service.disconnect()
     logger.info("👋 Goodbye!")
 
@@ -167,13 +186,39 @@ async def health_check():
         health["services"]["mongodb"] = f"error: {str(e)}"
         health["status"] = "degraded"
     
-    # Check Ollama
-    ollama_status = response_generator.check_ollama_status()
-    if ollama_status.get("status") == "healthy":
-        health["services"]["ollama"] = "healthy"
+    # Check LLM provider
+    if settings.llm_provider == "groq":
+        try:
+            groq_status = response_generator.check_groq_status()
+            if groq_status.get("status") == "healthy":
+                health["services"]["groq"] = "healthy"
+            else:
+                health["services"]["groq"] = f"error: {groq_status.get('error', 'unknown')}"
+                health["status"] = "degraded"
+        except Exception as e:
+            health["services"]["groq"] = f"error: {str(e)}"
+            health["status"] = "degraded"
+    elif settings.llm_provider == "openrouter":
+        try:
+            openrouter_status = await response_generator.check_openrouter_status()
+            if openrouter_status.get("status") == "healthy":
+                health["services"]["openrouter"] = "healthy"
+            else:
+                health["services"]["openrouter"] = f"error: {openrouter_status.get('error', 'unknown')}"
+                health["status"] = "degraded"
+        except Exception as e:
+            health["services"]["openrouter"] = f"error: {str(e)}"
+            health["status"] = "degraded"
     else:
-        health["services"]["ollama"] = f"error: {ollama_status.get('error', 'unknown')}"
-        health["status"] = "degraded"
+        ollama_status = response_generator.check_ollama_status()
+        if ollama_status.get("status") == "healthy":
+            health["services"]["ollama"] = "healthy"
+        else:
+            health["services"]["ollama"] = f"error: {ollama_status.get('error', 'unknown')}"
+            health["status"] = "degraded"
+    
+    # Add query translator stats
+    health["services"]["query_translator"] = query_translator.get_cache_stats()
     
     return health
 
@@ -181,13 +226,35 @@ async def health_check():
 @app.get("/info")
 async def get_info():
     """Get API and model information."""
+    # Determine current LLM
+    if settings.llm_provider == "groq":
+        llm_info = {
+            "provider": "groq",
+            "model": settings.groq_model
+        }
+    elif settings.llm_provider == "openrouter":
+        llm_info = {
+            "provider": "openrouter",
+            "model": settings.openrouter_model
+        }
+    else:
+        llm_info = {
+            "provider": "ollama",
+            "model": settings.ollama_model
+        }
+    
     return {
         "api_version": "1.0.0",
+        "llm": llm_info,
         "models": {
             "dense_embedding": settings.dense_embedding_model,
             "sparse_embedding": settings.sparse_embedding_model,
-            "late_interaction": settings.late_interaction_model,
-            "llm": settings.ollama_model
+            "late_interaction": settings.late_interaction_model
+        },
+        "features": {
+            "query_translation": True,
+            "supported_languages": ["vietnamese", "english"],
+            "translation_model": settings.groq_model
         },
         "config": {
             "max_turn_memory": settings.max_turn_memory,
@@ -227,6 +294,11 @@ async def chat(request: ChatRequest):
         
         logger.info(f"Session {session.session_id}: '{request.message}' → '{resolved_query}'")
         
+        # 2b. Translate query to English for vector search (if Vietnamese)
+        search_query, translation_debug = query_translator.translate_query(resolved_query)
+        
+        logger.info(f"Translation: '{resolved_query}' → '{search_query}' (lang: {translation_debug['detected_language']})")
+        
         # 3. Add user message to history
         user_message = await conversation_service.add_message(
             session.session_id,
@@ -235,9 +307,9 @@ async def chat(request: ChatRequest):
             resolved_query=resolved_query
         )
         
-        # 4. Perform hybrid search
+        # 4. Perform hybrid search with translated query
         search_results = await search_engine.search(
-            query=resolved_query,
+            query=search_query,  # Use translated query for search
             limit=request.max_sources or settings.max_sources_per_response,
             prefetch_limit=settings.prefetch_limit
         )
@@ -249,11 +321,14 @@ async def chat(request: ChatRequest):
             sources = []
         else:
             # 5. Generate response
+            # Use translated query for LLM, but pass original language for response formatting
             response_analysis = await response_generator.generate_response(
-                query=resolved_query,
+                query=search_query,  # Use translated query (English) for LLM
                 search_results=search_results,
                 max_sources=request.max_sources,
-                temperature=request.temperature
+                temperature=request.temperature,
+                original_query=resolved_query,  # Keep original for reference
+                original_language=translation_debug.get("detected_language", "english")
             )
             
             answer = response_analysis.answer
@@ -307,6 +382,8 @@ async def chat(request: ChatRequest):
             turn_number=len(state.recent_queries),  # Current turn count from state
             debug={
                 "resolution": resolution_debug,
+                "translation": translation_debug,  # Query translation info
+                "search_query": search_query,  # Actual query used for vector search
                 "search_results_count": len(search_results) if search_results else 0,
                 "entities_extracted": extracted_entities,
                 "current_topic": topic_str,

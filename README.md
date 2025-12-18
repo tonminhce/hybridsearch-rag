@@ -92,21 +92,31 @@ Import file `postman/QdrantRAG_Chat_API.postman_collection.json` vào Postman đ
 graph TB
     subgraph Chat["Chat API Layer"]
         A[User Query] --> B[Reference Resolver]
-        B --> |"'anh ấy' → 'Harry Potter'"| C[Query Analyzer]
+        B --> |"'anh ấy' → 'Harry Potter'"| QT
+        
+        subgraph QT["Query Translator"]
+            C1[Language Detector]
+            C1 --> |Vietnamese| C2[Groq LLaMA-3.1-8b<br/>Query Translation]
+            C1 --> |English| C3[Pass Through]
+            C2 --> C4[Translated Query]
+            C3 --> C4
+        end
+        
+        C4 --> D[Query Analyzer]
     end
 
     subgraph Embedding["FastEmbed Service (Local)"]
-        C --> D[Dense Model<br/>all-MiniLM-L6-v2]
-        C --> E[Sparse Model<br/>BM25]
-        C --> F[Late Interaction<br/>ColBERT v2.0]
+        D --> E1[Dense Model<br/>all-MiniLM-L6-v2]
+        D --> E2[Sparse Model<br/>BM25]
+        D --> E3[Late Interaction<br/>ColBERT v2.0]
     end
 
     subgraph Search["Hybrid Search Engine"]
-        D --> G[Dense Vector Search<br/>Cosine Similarity]
-        E --> H[Sparse Vector Search<br/>Dot Product]
-        G --> I[RRF Fusion<br/>Prefetch ~20 docs]
+        E1 --> G[Dense Vector Search]
+        E2 --> H[Sparse Vector Search]
+        G --> I[RRF Fusion]
         H --> I
-        F --> J[ColBERT Reranking<br/>MaxSim Score]
+        E3 --> J[ColBERT Reranking]
         I --> J
     end
 
@@ -115,8 +125,13 @@ graph TB
 
     subgraph Response["Response Generation"]
         L --> M[Context Builder]
-        M --> N[Ollama LLM<br/>phi3:mini]
+        M --> N[Groq LLaMA / Ollama<br/>Response in Vietnamese]
         N --> O[Structured Response]
+    end
+
+    subgraph Cache["Translation Cache"]
+        TC[(Redis Cache)]
+        C2 <--> |Cache Hit?| TC
     end
 
     subgraph State["Session Management"]
@@ -124,15 +139,37 @@ graph TB
         Q[(MongoDB)] <--> |Full History| O
     end
 
+    style QT fill:#ffd93d
+    style TC fill:#ffd93d
     style K fill:#ff6b6b
     style N fill:#4ecdc4
-    style O fill:#45b7d1
-    style D fill:#a8e6cf
-    style E fill:#a8e6cf
-    style F fill:#a8e6cf
 ```
 
 </div>
+
+### Query Translation Flow
+
+```
+User: "Con chim cú của nhân vật chính tên gì?"
+    ↓
+Language Detection: Vietnamese detected
+    ↓
+Groq LLaMA-3.1-8b: Translate to English
+    ↓
+"What is the name of the main character's owl?"
+    ↓
+Vector Search (English embeddings)
+    ↓
+Results found!
+    ↓
+Response Generator receives:
+  - Translated query (for context understanding)
+  - Original query (for terminology preservation)
+    ↓
+LLM responds using user's original terms:
+"Con chim cú của Harry Potter tên là Hedwig."
+(NOT "chim ưng" - preserves "chim cú" from original query)
+```
 
 ### Document Ingestion Flow
 
