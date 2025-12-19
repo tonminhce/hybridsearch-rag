@@ -50,6 +50,21 @@ class Settings(BaseSettings):
     chunk_overlap_tokens: int = Field(50, env="CHUNK_OVERLAP_TOKENS")
     batch_size: int = Field(32, env="BATCH_SIZE")
     
+    # Advanced Chunking Strategy (Production)
+    chunking_strategy: str = Field("semantic", env="CHUNKING_STRATEGY")  # fixed_size, sentence, semantic, hierarchical
+    target_chunk_size: int = Field(500, env="TARGET_CHUNK_SIZE")  # Target words per chunk
+    max_chunk_size: int = Field(750, env="MAX_CHUNK_SIZE")  # Hard limit
+    min_chunk_size: int = Field(100, env="MIN_CHUNK_SIZE")  # Minimum viable chunk
+    overlap_sentences: int = Field(2, env="OVERLAP_SENTENCES")  # Sentence overlap for context
+    
+    # Text Preprocessing (Production)
+    preprocessing_strategy: str = Field("moderate", env="PREPROCESSING_STRATEGY")  # minimal, moderate, aggressive
+    enable_deduplication: bool = Field(True, env="ENABLE_DEDUPLICATION")
+    
+    # Embedding Quality Monitoring (Production)
+    enable_quality_monitoring: bool = Field(True, env="ENABLE_QUALITY_MONITORING")
+    quality_alert_threshold: float = Field(0.1, env="QUALITY_ALERT_THRESHOLD")  # Alert if >10% anomalies
+    
     # Response Generation
     max_response_tokens: int = Field(1000, env="MAX_RESPONSE_TOKENS")
     response_temperature: float = Field(0.1, env="RESPONSE_TEMPERATURE")

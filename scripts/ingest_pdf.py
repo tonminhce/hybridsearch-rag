@@ -7,11 +7,14 @@ This script processes PDF documents (like books) with:
 2. Context-aware chunking to prevent context loss
 3. Hierarchical document structure (document → chapters → chunks)
 4. Overlap between chunks to maintain continuity
+5. Semantic chunking with sentence-boundary awareness (Production)
+6. Embedding quality monitoring (Production)
 
 Giải quyết các vấn đề:
 - RAM overflow: Xử lý streaming từng batch pages
 - Context loss: Overlapping chunks + chapter context + hierarchical structure
 - Traceability: Lưu page numbers, chapter titles trong metadata
+- Quality: Semantic chunking + preprocessing + quality monitoring
 """
 
 import sys
@@ -40,7 +43,12 @@ from core.services.pdf_processor import (
     ChunkType,
     create_contextual_chunk_text
 )
+# Production-grade chunking and quality modules
+from core.services.chunking_strategy import SemanticChunker, AdvancedPDFChunk
+from core.services.text_preprocessing import TextPreprocessor, PreprocessingStrategy
+from core.services.embedding_quality import EmbeddingQualityMonitor
 from core.models.document import Document, DocumentMetadata, DocumentType
+import fitz  # PyMuPDF for semantic processing
 from rich.console import Console
 from rich.progress import Progress, TaskID, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
 from rich.table import Table
@@ -81,7 +89,9 @@ class PDFIngestionPipeline:
         chunk_overlap: int = 100,
         embedding_batch_size: int = 8,  # Nhỏ để tiết kiệm RAM
         use_hierarchical: bool = True,   # Dùng hierarchical chunking
-        include_context_prefix: bool = True  # Thêm chapter/page vào text
+        include_context_prefix: bool = True,  # Thêm chapter/page vào text
+        use_semantic_chunking: bool = False,  # NEW: Use semantic chunking
+        enable_quality_monitoring: bool = True  # NEW: Monitor embedding quality
     ):
         self.settings = settings
         self.embedding_service = embedding_service
@@ -94,6 +104,7 @@ class PDFIngestionPipeline:
         self.embedding_batch_size = embedding_batch_size
         self.use_hierarchical = use_hierarchical
         self.include_context_prefix = include_context_prefix
+        self.use_semantic_chunking = use_semantic_chunking
         
         # Initialize PDF processor
         self.pdf_processor = PDFProcessor(
@@ -102,6 +113,27 @@ class PDFIngestionPipeline:
             detect_chapters=True,
             include_page_context=True
         )
+        
+        # NEW: Initialize semantic chunking components
+        if use_semantic_chunking:
+            self.semantic_chunker = SemanticChunker(
+                target_chunk_size=chunk_size,
+                max_chunk_size=int(chunk_size * 1.5),
+                min_chunk_size=50
+            )
+            self.text_preprocessor = TextPreprocessor(
+                strategy=PreprocessingStrategy.MODERATE
+            )
+            self.console.print("[green]✓ Semantic chunking enabled[/green]")
+        else:
+            self.semantic_chunker = None
+            self.text_preprocessor = None
+        
+        # NEW: Initialize quality monitor
+        if enable_quality_monitoring:
+            self.quality_monitor = EmbeddingQualityMonitor(window_size=1000)
+        else:
+            self.quality_monitor = None
         
         # Statistics
         self.stats = {
@@ -135,7 +167,10 @@ class PDFIngestionPipeline:
         self.console.print(f"\n📖 Processing: [bold]{pdf_path.name}[/bold]")
         
         try:
-            if self.use_hierarchical:
+            # Route to appropriate chunking strategy
+            if self.use_semantic_chunking:
+                return await self._ingest_semantic(pdf_path, custom_metadata)
+            elif self.use_hierarchical:
                 return await self._ingest_hierarchical(pdf_path, custom_metadata)
             else:
                 return await self._ingest_streaming(pdf_path, custom_metadata)
@@ -143,6 +178,213 @@ class PDFIngestionPipeline:
         finally:
             # Force garbage collection after processing
             gc.collect()
+    
+    async def _ingest_semantic(
+        self,
+        pdf_path: Path,
+        custom_metadata: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Ingest PDF using advanced semantic chunking strategy.
+        
+        Features:
+        - Sentence-boundary aware chunking (never splits mid-sentence)
+        - Semantic similarity-based split points
+        - Text preprocessing for better embedding quality
+        - Quality monitoring and anomaly detection
+        - Content deduplication
+        """
+        self.console.print("🧠 Using [bold cyan]semantic chunking[/bold cyan] strategy...")
+        self.stats["_start"] = time.time()
+        
+        # Step 1: Extract text from PDF
+        with self.console.status("📄 Extracting text from PDF..."):
+            doc = fitz.open(pdf_path)
+            total_pages = len(doc)
+            metadata = doc.metadata
+            title = metadata.get("title", pdf_path.stem)
+            author = metadata.get("author")
+            
+            # Extract all text with page tracking
+            page_texts = []
+            for page_num in range(total_pages):
+                page = doc[page_num]
+                text = page.get_text("text")
+                if text.strip():
+                    page_texts.append({
+                        "text": text,
+                        "page": page_num + 1
+                    })
+            doc.close()
+            
+            full_text = "\n\n".join([p["text"] for p in page_texts])
+            total_words = len(full_text.split())
+        
+        self.console.print(f"   📖 Title: [bold]{title}[/bold]")
+        self.console.print(f"   📄 Pages: {total_pages}, Words: {total_words:,}")
+        
+        # Step 2: Preprocess text
+        with self.console.status("🧹 Preprocessing text for embedding quality..."):
+            preprocess_result = self.text_preprocessor.preprocess(full_text)
+            cleaned_text = preprocess_result.cleaned_text
+            
+            self.console.print(
+                f"   ✨ Cleaned: {preprocess_result.original_length:,} → "
+                f"{preprocess_result.cleaned_length:,} chars "
+                f"({(1-preprocess_result.cleaned_length/preprocess_result.original_length)*100:.1f}% reduction)"
+            )
+            
+            if preprocess_result.warnings:
+                for warning in preprocess_result.warnings:
+                    self.console.print(f"   ⚠️ {warning}")
+        
+        # Step 3: Semantic chunking
+        with self.console.status("✂️ Creating semantic chunks..."):
+            chunks = self.semantic_chunker.chunk_text(
+                cleaned_text,
+                chapter_title=title,
+                page_info={"page_start": 1, "page_end": total_pages}
+            )
+            
+            # Deduplicate chunks
+            from core.services.text_preprocessing import ContentDeduplicator
+            deduplicator = ContentDeduplicator(similarity_threshold=0.95)
+            chunk_contents = [c.content for c in chunks]
+            unique_contents = deduplicator.deduplicate_chunks(chunk_contents)
+            
+            # Filter chunks to only unique ones
+            unique_chunks = [c for c in chunks if c.content in unique_contents]
+            
+            removed_count = len(chunks) - len(unique_chunks)
+            if removed_count > 0:
+                self.console.print(f"   🔄 Removed {removed_count} duplicate chunks")
+            
+            chunks = unique_chunks
+        
+        self.console.print(f"   📦 Created {len(chunks)} semantic chunks")
+        
+        # Show chunk quality stats
+        if chunks:
+            avg_coherence = sum(c.semantic_coherence_score for c in chunks) / len(chunks)
+            avg_words = sum(c.word_count for c in chunks) / len(chunks)
+            self.console.print(
+                f"   📊 Avg coherence: {avg_coherence:.2f}, "
+                f"Avg words/chunk: {avg_words:.0f}"
+            )
+        
+        self.stats["total_pages"] = total_pages
+        self.stats["total_words"] = total_words
+        self.stats["total_chunks"] = len(chunks)
+        
+        # Step 4: Generate embeddings with quality monitoring
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total} chunks"),
+            TimeElapsedColumn(),
+            console=self.console
+        ) as progress:
+            task = progress.add_task("🔢 Generating embeddings...", total=len(chunks))
+            
+            for i in range(0, len(chunks), self.embedding_batch_size):
+                batch = chunks[i:i + self.embedding_batch_size]
+                batch_num = i // self.embedding_batch_size + 1
+                
+                # Prepare texts with context
+                texts = []
+                for chunk in batch:
+                    text = chunk.content
+                    if chunk.chapter_title:
+                        text = f"[{chunk.chapter_title}] {text}"
+                    texts.append(text)
+                
+                # Generate hybrid embeddings
+                embed_start = time.time()
+                hybrid_results = self.embedding_service.create_hybrid_embeddings_batch(texts)
+                self.stats["embedding_time"] += time.time() - embed_start
+                
+                # Quality monitoring
+                if self.quality_monitor:
+                    embeddings = [r.dense_embedding for r in hybrid_results]
+                    quality_report = self.quality_monitor.analyze_batch(embeddings, texts)
+                    
+                    if not quality_report.is_healthy():
+                        self.console.print(
+                            f"   ⚠️ Batch {batch_num}: Quality issues detected"
+                        )
+                
+                # Ingest chunks
+                upsert_start = time.time()
+                for chunk, hybrid_result, text in zip(batch, hybrid_results, texts):
+                    try:
+                        metadata = DocumentMetadata(
+                            title=title,
+                            author=author,
+                            document_type=DocumentType.PDF,
+                            source=str(pdf_path),
+                            custom_fields={
+                                "page_start": chunk.page_start,
+                                "page_end": chunk.page_end,
+                                "chapter_title": chunk.chapter_title,
+                                "chunk_index": chunk.chunk_index,
+                                "semantic_coherence": chunk.semantic_coherence_score,
+                                "keywords": chunk.topic_keywords,
+                                "context_before": chunk.context_before[:100] if chunk.context_before else None,
+                                "word_count": chunk.word_count,
+                                "sentence_count": chunk.sentence_count,
+                                **(custom_metadata or {})
+                            }
+                        )
+                        
+                        document = Document(content=text, metadata=metadata)
+                        
+                        result = self.document_store.ingest_document_hybrid(
+                            document=document,
+                            dense_embedding=hybrid_result.dense_embedding,
+                            sparse_embedding=hybrid_result.sparse_embedding,
+                            late_interaction_embedding=hybrid_result.late_interaction_embedding,
+                            chunk_hybrid_embeddings=None
+                        )
+                        
+                        if result.success:
+                            self.stats["successful_chunks"] += 1
+                        else:
+                            self.stats["failed_chunks"] += 1
+                            
+                    except Exception as e:
+                        self.stats["failed_chunks"] += 1
+                        self.logger.error(f"Error ingesting chunk: {e}")
+                
+                self.stats["upsert_time"] += time.time() - upsert_start
+                progress.update(task, advance=len(batch))
+                
+                # Garbage collection
+                if batch_num % 5 == 0:
+                    gc.collect()
+        
+        # Show quality monitoring summary
+        if self.quality_monitor:
+            health = self.quality_monitor.get_health_status()
+            self.console.print(
+                f"\n   🩺 Embedding quality: [bold]{health['status']}[/bold] "
+                f"(anomaly rate: {health.get('recent_anomaly_rate', 0):.1%})"
+            )
+        
+        self.stats["processing_time"] = time.time() - self.stats["_start"]
+        
+        # Create pseudo PDFDocument for report
+        class SemanticPDFDoc:
+            pass
+        pdf_doc = SemanticPDFDoc()
+        pdf_doc.title = title
+        pdf_doc.author = author
+        pdf_doc.total_pages = total_pages
+        pdf_doc.total_words = total_words
+        pdf_doc.chapters = []
+        pdf_doc.file_path = str(pdf_path)
+        
+        return self._generate_report(pdf_doc)
     
     async def _ingest_hierarchical(
         self,
@@ -472,8 +714,8 @@ async def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Ingest a single PDF
-  python scripts/ingest_pdf.py --pdf-path data/documents/book.pdf
+  # Ingest a single PDF with semantic chunking (recommended)
+  python scripts/ingest_pdf.py --pdf-path data/documents/book.pdf --semantic
 
   # Ingest with custom chunk size (for dense books)
   python scripts/ingest_pdf.py --pdf-path book.pdf --chunk-size 300 --chunk-overlap 75
@@ -481,8 +723,20 @@ Examples:
   # Use streaming for very large PDFs (>500 pages)
   python scripts/ingest_pdf.py --pdf-path large_book.pdf --streaming
 
-  # Ingest all PDFs in a directory
-  python scripts/ingest_pdf.py --pdf-dir data/documents/
+  # Ingest all PDFs in a directory with semantic chunking
+  python scripts/ingest_pdf.py --pdf-dir data/documents/ --semantic
+
+Chunking Strategies:
+  --semantic    : Advanced semantic-aware chunking (recommended for production)
+                  - Never splits mid-sentence
+                  - Groups semantically related content
+                  - Includes quality monitoring
+  
+  (default)     : Hierarchical chunking with chapter detection
+                  - Good for structured documents with chapters
+  
+  --streaming   : Memory-efficient streaming for very large files
+                  - Best for PDFs > 500 pages
         """
     )
     
@@ -515,6 +769,11 @@ Examples:
         help="Batch size for embedding generation (lower = less RAM)"
     )
     parser.add_argument(
+        "--semantic",
+        action="store_true",
+        help="Use semantic chunking strategy (recommended for production)"
+    )
+    parser.add_argument(
         "--streaming",
         action="store_true",
         help="Use streaming mode for very large PDFs (>500 pages)"
@@ -523,6 +782,17 @@ Examples:
         "--no-context-prefix",
         action="store_true",
         help="Don't add chapter/page context to chunk text"
+    )
+    parser.add_argument(
+        "--no-quality-monitoring",
+        action="store_true",
+        help="Disable embedding quality monitoring"
+    )
+    parser.add_argument(
+        "--preprocessing",
+        default="moderate",
+        choices=["minimal", "moderate", "aggressive"],
+        help="Text preprocessing intensity (default: moderate)"
     )
     parser.add_argument(
         "--recreate-collection",
@@ -554,9 +824,11 @@ Examples:
         "[cyan]Hybrid Search with Context-Aware Chunking[/cyan]\n"
         "Processing PDFs with dense, sparse, and late interaction embeddings...\n\n"
         "[yellow]Features:[/yellow]\n"
+        "• Semantic chunking (never splits mid-sentence)\n"
         "• Overlapping chunks to prevent context loss\n"
         "• Chapter detection for hierarchical structure\n"
         "• Memory-efficient streaming for large files\n"
+        "• Embedding quality monitoring\n"
         "• Page/chapter metadata for traceability",
         border_style="blue"
     ))
@@ -586,20 +858,30 @@ Examples:
         else:
             qdrant_manager.initialize_collection()
         
+        # Determine chunking mode
+        if args.semantic:
+            mode = "Semantic"
+        elif args.streaming:
+            mode = "Streaming"
+        else:
+            mode = "Hierarchical"
+        
         # Show configuration
         config_table = Table(title="Ingestion Configuration")
         config_table.add_column("Setting", style="cyan")
         config_table.add_column("Value", style="green")
         
+        config_table.add_row("Chunking Strategy", f"[bold]{mode}[/bold]")
         config_table.add_row("Chunk Size", f"{args.chunk_size} words")
         config_table.add_row("Chunk Overlap", f"{args.chunk_overlap} words ({args.chunk_overlap/args.chunk_size*100:.0f}%)")
         config_table.add_row("Embedding Batch", str(args.embedding_batch_size))
-        config_table.add_row("Mode", "Streaming" if args.streaming else "Hierarchical")
+        config_table.add_row("Preprocessing", args.preprocessing)
+        config_table.add_row("Quality Monitoring", "No" if args.no_quality_monitoring else "Yes")
         config_table.add_row("Context Prefix", "No" if args.no_context_prefix else "Yes")
         
         console.print(config_table)
         
-        # Initialize pipeline
+        # Initialize pipeline with new options
         pipeline = PDFIngestionPipeline(
             settings=settings,
             embedding_service=embedding_service,
@@ -608,8 +890,10 @@ Examples:
             chunk_size=args.chunk_size,
             chunk_overlap=args.chunk_overlap,
             embedding_batch_size=args.embedding_batch_size,
-            use_hierarchical=not args.streaming,
-            include_context_prefix=not args.no_context_prefix
+            use_hierarchical=not args.streaming and not args.semantic,
+            include_context_prefix=not args.no_context_prefix,
+            use_semantic_chunking=args.semantic,
+            enable_quality_monitoring=not args.no_quality_monitoring
         )
         
         # Collect PDF files
