@@ -592,16 +592,26 @@ class PDFProcessor:
 def create_contextual_chunk_text(
     chunk: PDFChunk,
     include_chapter: bool = True,
-    include_page: bool = True
+    include_page: bool = True,
+    book_title: str = None  # Thêm tên sách
 ) -> str:
     """
     Create chunk text with embedded context for better retrieval.
     
     Ví dụ output:
-    "[Chapter: The Boy Who Lived | Pages 1-5] Harry Potter was a perfectly 
-    normal boy until..."
+    "[Book: Harry Potter | Chapter: The Boy Who Lived | Pages 1-5] Harry Potter 
+    was a perfectly normal boy until..."
+    
+    Lợi ích:
+    - Khi search "trong sách Harry Potter", semantic search sẽ match được
+    - Biết rõ chunk thuộc sách nào khi có nhiều sách
+    - Hierarchical context: Book → Chapter → Page → Content
     """
     prefix_parts = []
+    
+    # Thêm tên sách đầu tiên (quan trọng nhất)
+    if book_title:
+        prefix_parts.append(f"Book: {book_title}")
     
     if include_chapter and chunk.chapter_title:
         prefix_parts.append(f"Chapter: {chunk.chapter_title}")

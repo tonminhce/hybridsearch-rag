@@ -3,15 +3,15 @@
 PDF Document Ingestion Script for QdrantRAG with Hybrid Embeddings.
 
 This script processes PDF documents (like books) with:
-1. Memory-efficient streaming processing
-2. Context-aware chunking to prevent context loss
-3. Hierarchical document structure (document → chapters → chunks)
-4. Overlap between chunks to maintain continuity
+1. Context-aware hierarchical chunking to prevent context loss
+2. Hierarchical document structure (document → chapters → chunks)  
+3. Overlap between chunks to maintain continuity
+4. Full metadata preservation (book title, author, chapter, pages)
 
 Giải quyết các vấn đề:
-- RAM overflow: Xử lý streaming từng batch pages
 - Context loss: Overlapping chunks + chapter context + hierarchical structure
-- Traceability: Lưu page numbers, chapter titles trong metadata
+- Traceability: Lưu book title, page numbers, chapter titles trong metadata
+- Searchability: Thêm book/chapter/page vào text để semantic search tốt hơn
 """
 
 import sys
@@ -62,13 +62,13 @@ def setup_logging(log_level: str = "INFO"):
 
 class PDFIngestionPipeline:
     """
-    Memory-efficient PDF ingestion pipeline.
+    Hierarchical PDF ingestion pipeline with full metadata preservation.
     
-    Xử lý PDF lớn mà không tràn RAM bằng cách:
-    1. Streaming: Đọc và xử lý từng batch pages
-    2. Batch embedding: Generate embeddings theo batch nhỏ
-    3. Incremental upsert: Upsert vào Qdrant theo batch
-    4. Garbage collection: Clear memory sau mỗi batch
+    Xử lý PDF với đầy đủ context:
+    1. Hierarchical chunking: Document → Chapter → Chunk
+    2. Batch embedding: Generate embeddings theo batch nhỏ  
+    3. Full metadata: Book title, author, chapter, pages
+    4. Context prefix: Thêm [Book | Chapter | Pages] vào text
     """
     
     def __init__(
@@ -80,8 +80,7 @@ class PDFIngestionPipeline:
         chunk_size: int = 500,
         chunk_overlap: int = 100,
         embedding_batch_size: int = 8,  # Nhỏ để tiết kiệm RAM
-        use_hierarchical: bool = True,   # Dùng hierarchical chunking
-        include_context_prefix: bool = True  # Thêm chapter/page vào text
+        include_context_prefix: bool = True  # Thêm book/chapter/page vào text
     ):
         self.settings = settings
         self.embedding_service = embedding_service
@@ -92,7 +91,6 @@ class PDFIngestionPipeline:
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.embedding_batch_size = embedding_batch_size
-        self.use_hierarchical = use_hierarchical
         self.include_context_prefix = include_context_prefix
         
         # Initialize PDF processor
@@ -122,7 +120,7 @@ class PDFIngestionPipeline:
         custom_metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Ingest a PDF file with memory-efficient processing.
+        Ingest a PDF file with hierarchical chunking.
         
         Args:
             pdf_path: Path to the PDF file
@@ -132,13 +130,11 @@ class PDFIngestionPipeline:
             Dictionary with ingestion statistics
         """
         start_time = time.time()
+        self.stats["_start"] = start_time
         self.console.print(f"\n📖 Processing: [bold]{pdf_path.name}[/bold]")
         
         try:
-            if self.use_hierarchical:
-                return await self._ingest_hierarchical(pdf_path, custom_metadata)
-            else:
-                return await self._ingest_streaming(pdf_path, custom_metadata)
+            return await self._ingest_hierarchical(pdf_path, custom_metadata)
         
         finally:
             # Force garbage collection after processing
@@ -187,79 +183,6 @@ class PDFIngestionPipeline:
         )
         
         self.stats["processing_time"] = time.time() - self.stats.get("_start", time.time())
-        
-        return self._generate_report(pdf_doc)
-    
-    async def _ingest_streaming(
-        self,
-        pdf_path: Path,
-        custom_metadata: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
-        """
-        Ingest PDF using streaming approach for very large files.
-        
-        Process page by page, never loading entire PDF into memory.
-        """
-        self.console.print("🌊 Using streaming approach for large PDF...")
-        self.stats["_start"] = time.time()
-        
-        # Create generator
-        chunk_generator = self.pdf_processor.process_pdf_streaming(
-            pdf_path,
-            batch_size=10  # 10 pages at a time
-        )
-        
-        pdf_doc = None
-        batch_num = 0
-        
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            TimeElapsedColumn(),
-            console=self.console
-        ) as progress:
-            task = progress.add_task("Processing PDF...", total=None)
-            
-            try:
-                while True:
-                    try:
-                        chunk_batch = next(chunk_generator)
-                        batch_num += 1
-                        
-                        progress.update(
-                            task, 
-                            description=f"Processing batch {batch_num}... ({len(chunk_batch)} chunks)"
-                        )
-                        
-                        # Process this batch
-                        await self._process_single_batch(
-                            chunk_batch,
-                            None,  # No pdf_doc yet
-                            custom_metadata,
-                            batch_num
-                        )
-                        
-                        # Clear batch from memory
-                        del chunk_batch
-                        gc.collect()
-                        
-                    except StopIteration as e:
-                        # Generator finished, get return value (PDFDocument)
-                        pdf_doc = e.value
-                        break
-            
-            except Exception as e:
-                self.logger.error(f"Error in streaming processing: {e}")
-                raise
-        
-        self.stats["processing_time"] = time.time() - self.stats["_start"]
-        
-        if pdf_doc:
-            self.stats["total_pages"] = pdf_doc.total_pages
-            self.stats["total_words"] = pdf_doc.total_words
-            self.stats["chapters_detected"] = len(pdf_doc.chapters)
         
         return self._generate_report(pdf_doc)
     
@@ -316,10 +239,17 @@ class PDFIngestionPipeline:
             return
         
         # Prepare texts for embedding
-        # Use contextual text (with chapter/page prefix) for better retrieval
+        # Use contextual text (with book/chapter/page prefix) for better retrieval
         if self.include_context_prefix:
+            # Lấy tên sách từ pdf_doc để thêm vào context
+            book_title = pdf_doc.title if pdf_doc else None
             texts = [
-                create_contextual_chunk_text(chunk, include_chapter=True, include_page=True)
+                create_contextual_chunk_text(
+                    chunk, 
+                    include_chapter=True, 
+                    include_page=True,
+                    book_title=book_title  # Thêm tên sách vào prefix
+                )
                 for chunk in chunks
             ]
         else:
@@ -459,7 +389,6 @@ class PDFIngestionPipeline:
                 "chunk_size": self.chunk_size,
                 "chunk_overlap": self.chunk_overlap,
                 "embedding_batch_size": self.embedding_batch_size,
-                "hierarchical": self.use_hierarchical,
                 "context_prefix": self.include_context_prefix
             }
         }
@@ -478,11 +407,11 @@ Examples:
   # Ingest with custom chunk size (for dense books)
   python scripts/ingest_pdf.py --pdf-path book.pdf --chunk-size 300 --chunk-overlap 75
 
-  # Use streaming for very large PDFs (>500 pages)
-  python scripts/ingest_pdf.py --pdf-path large_book.pdf --streaming
-
   # Ingest all PDFs in a directory
   python scripts/ingest_pdf.py --pdf-dir data/documents/
+  
+  # Recreate collection and re-ingest
+  python scripts/ingest_pdf.py --pdf-path book.pdf --recreate-collection
         """
     )
     
@@ -515,14 +444,9 @@ Examples:
         help="Batch size for embedding generation (lower = less RAM)"
     )
     parser.add_argument(
-        "--streaming",
-        action="store_true",
-        help="Use streaming mode for very large PDFs (>500 pages)"
-    )
-    parser.add_argument(
         "--no-context-prefix",
         action="store_true",
-        help="Don't add chapter/page context to chunk text"
+        help="Don't add book/chapter/page context to chunk text"
     )
     parser.add_argument(
         "--recreate-collection",
@@ -556,8 +480,8 @@ Examples:
         "[yellow]Features:[/yellow]\n"
         "• Overlapping chunks to prevent context loss\n"
         "• Chapter detection for hierarchical structure\n"
-        "• Memory-efficient streaming for large files\n"
-        "• Page/chapter metadata for traceability",
+        "• Full metadata: Book title, author, chapter, pages\n"
+        "• Context prefix: [Book | Chapter | Pages] in chunk text",
         border_style="blue"
     ))
     
@@ -594,8 +518,8 @@ Examples:
         config_table.add_row("Chunk Size", f"{args.chunk_size} words")
         config_table.add_row("Chunk Overlap", f"{args.chunk_overlap} words ({args.chunk_overlap/args.chunk_size*100:.0f}%)")
         config_table.add_row("Embedding Batch", str(args.embedding_batch_size))
-        config_table.add_row("Mode", "Streaming" if args.streaming else "Hierarchical")
-        config_table.add_row("Context Prefix", "No" if args.no_context_prefix else "Yes")
+        config_table.add_row("Mode", "Hierarchical")
+        config_table.add_row("Context Prefix", "No" if args.no_context_prefix else "Yes (Book + Chapter + Pages)")
         
         console.print(config_table)
         
@@ -608,7 +532,6 @@ Examples:
             chunk_size=args.chunk_size,
             chunk_overlap=args.chunk_overlap,
             embedding_batch_size=args.embedding_batch_size,
-            use_hierarchical=not args.streaming,
             include_context_prefix=not args.no_context_prefix
         )
         
